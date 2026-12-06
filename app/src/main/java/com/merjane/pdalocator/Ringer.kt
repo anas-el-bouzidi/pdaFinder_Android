@@ -13,7 +13,17 @@ import android.util.Log
 
 object BleProtocol {
     const val MANUFACTURER_ID = 0xFFFF
+
+    const val CMD_RING = 1.toByte()
+    const val CMD_RING_ALL = 0xFF.toByte()
+
+    /** Legacy payload for backward compatibility: rings all PDAs. */
     val TRIGGER_PAYLOAD = byteArrayOf(77, 82, 1, -1)
+
+    /** Build a ring trigger payload: [CMD_RING, targetId]. targetId 0xFF = ring all. */
+    fun ringPayload(targetId: Int): ByteArray {
+        return byteArrayOf(CMD_RING, targetId.toByte())
+    }
 }
 
 object Ringer {

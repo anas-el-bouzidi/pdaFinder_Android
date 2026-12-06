@@ -33,8 +33,8 @@ class BleBackgroundService : Service() {
         private const val TAG = "BleService"
         private const val CHANNEL_ID = "pda_locator_channel"
         private const val NOTIFICATION_ID = 1
-        private const val BEACON_NAME = "MARJANE_PDA_01"
         private const val RING_DURATION_MS = 10_000L
+        private const val DEFAULT_TARGET_PDA_ID = 0xFF // 0xFF = ring all
     }
 
     private var adapter: BluetoothAdapter? = null
@@ -45,6 +45,7 @@ class BleBackgroundService : Service() {
 
     private var beaconRunning = false
     private var triggerScanRunning = false
+    private var lastKnownPdaId: Int = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -74,6 +75,17 @@ class BleBackgroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val currentId = PdaConfig.getPdaId(applicationContext)
+        if (currentId != lastKnownPdaId) {
+            // PDA ID changed: stop the old beacon, update lastKnownPdaId, and restart.
+            stopBeacon()
+            beaconRunning = false
+            lastKnownPdaId = currentId
+            startBeacon()
+            startTriggerScan()
+            return START_STICKY
+        }
+        lastKnownPdaId = currentId
         startBeacon()
         startTriggerScan()
         return START_STICKY
@@ -98,7 +110,8 @@ class BleBackgroundService : Service() {
         try {
             if (hasConnectPermission()) {
                 if (originalAdapterName == null) originalAdapterName = bt.name
-                bt.name = BEACON_NAME
+                val pdaId = PdaConfig.getPdaId(applicationContext)
+                bt.name = "MARJANE_PDA_${pdaId % 100}"
             }
 
             advertiser = bt.bluetoothLeAdvertiser
@@ -162,9 +175,10 @@ class BleBackgroundService : Service() {
             return
         }
 
-        // A filter is REQUIRED: Android blocks unfiltered scans when the screen is off
+        // Match on manufacturer ID only; CMD_RING check happens in the callback.
+        // Empty data matches any manufacturer data for that ID (screen-off requires a filter).
         val filter = ScanFilter.Builder()
-            .setManufacturerData(BleProtocol.MANUFACTURER_ID, BleProtocol.TRIGGER_PAYLOAD)
+            .setManufacturerData(BleProtocol.MANUFACTURER_ID, byteArrayOf())
             .build()
 
         val settings = ScanSettings.Builder()
@@ -192,8 +206,27 @@ class BleBackgroundService : Service() {
 
     private val triggerCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            Log.d(TAG, "Ring trigger received")
-            Ringer.start(this@BleBackgroundService, RING_DURATION_MS)
+            val mfr = result.scanRecord?.getManufacturerSpecificData(BleProtocol.MANUFACTURER_ID)
+            val targetId: Int = if (mfr != null && mfr.size >= 2 && mfr[0] == BleProtocol.CMD_RING) {
+                // New payload: [CMD_RING, targetId]
+                (mfr[1].toInt() and 0xFF).toInt()
+            } else if (mfr != null && mfr.contentEquals(BleProtocol.TRIGGER_PAYLOAD)) {
+                // Legacy payload: ring all PDAs
+                DEFAULT_TARGET_PDA_ID
+            } else {
+                // Unexpected trigger payload: ignore
+                -1
+            }
+
+            Log.d(TAG, "Ring trigger received, targetId=$targetId")
+            if (targetId < 0) return
+
+            val pdaId = PdaConfig.getPdaId(applicationContext)
+            if (targetId == DEFAULT_TARGET_PDA_ID || pdaId == targetId) {
+                Ringer.start(this@BleBackgroundService, RING_DURATION_MS)
+            } else {
+                Log.d(TAG, "Ring trigger ignored: targetId=$targetId but this PDA is $pdaId")
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {

@@ -42,15 +42,23 @@ class MainActivity : AppCompatActivity() {
         private const val RING_TRIGGER_DURATION_MS = 6000L
         private const val RING_AUDIO_DURATION_MS = 10000L
 
+        // RSSI smoothing: keep last N readings per device address, average before hot/warm/cold.
+        // Warehouse has lots of metal/interference, so never trust a single reading.
+        private const val RSSI_HISTORY_SIZE = 10
+
         private const val COLOR_HOT = "#F44336"
         private const val COLOR_WARM = "#FFC107"
         private const val COLOR_COLD = "#2196F3"
         private const val COLOR_IDLE = "#9E9E9E"
+
+        // Target PDA number: radar and ring trigger only match this PDA's ID
+        private const val DEFAULT_TARGET_PDA_ID = 0xFF  // 0xFF = ring all
     }
 
     private lateinit var statusText: TextView
     private lateinit var radarView: RadarView
     private lateinit var radarCaptionText: TextView
+    private lateinit var targetPdaText: TextView
     private lateinit var ringTargetButton: Button
     private lateinit var startServiceButton: Button
     private lateinit var stopServiceButton: Button
@@ -61,6 +69,12 @@ class MainActivity : AppCompatActivity() {
 
     private var hunterAdvertiser: BluetoothLeAdvertiser? = null
     private var isRingTriggerActive = false
+
+    // Target PDA number: 0xFF = ring all, otherwise only PDA with matching ID will ring
+    private var targetPdaId: Int = DEFAULT_TARGET_PDA_ID
+
+    // RSSI history per device address (key = address or device name when address unavailable).
+    private val rssiHistory = mutableMapOf<String, MutableList<Int>>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val radarResetRunnable = Runnable { resetRadar() }
@@ -179,6 +193,14 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 8, 0, 16)
         }
 
+        targetPdaText = TextView(this).apply {
+            text = "Target PDA: ${if (targetPdaId == 0xFF) "ALL" else targetPdaId}"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#666666"))
+            setPadding(0, 4, 0, 4)
+        }
+
         ringTargetButton = Button(this).apply {
             text = "\uD83D\uDD14 Ring Target PDA"
             textSize = 16f
@@ -201,6 +223,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(statusText)
         root.addView(radarView)
         root.addView(radarCaptionText)
+        root.addView(targetPdaText)
         root.addView(ringTargetButton)
         root.addView(startServiceButton)
         root.addView(stopServiceButton)
@@ -294,10 +317,25 @@ class MainActivity : AppCompatActivity() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             // 1) Ring trigger: matched on manufacturer data (the packet has no name)
             val mfr = result.scanRecord?.getManufacturerSpecificData(BleProtocol.MANUFACTURER_ID)
-            if (mfr != null && mfr.contentEquals(BleProtocol.TRIGGER_PAYLOAD)) {
-                runOnUiThread {
-                    statusText.text = "\uD83D\uDD14 RINGING! Someone is looking for this PDA!"
-                    Ringer.start(this@MainActivity, RING_AUDIO_DURATION_MS)
+            val ringTargetId: Int = if (mfr != null && mfr.size >= 2 && mfr[0] == BleProtocol.CMD_RING) {
+                // New payload: [CMD_RING, targetId]
+                (mfr[1].toInt() and 0xFF).toInt()
+            } else if (mfr != null && mfr.contentEquals(BleProtocol.TRIGGER_PAYLOAD)) {
+                // Legacy payload: ring all PDAs
+                DEFAULT_TARGET_PDA_ID
+            } else {
+                -1
+            }
+            if (ringTargetId >= 0) {
+                // Only ring if targetPdaId is 0xFF (ring all) or matches this PDA's ID
+                val pdaId = PdaConfig.getPdaId(applicationContext)
+                if (ringTargetId == DEFAULT_TARGET_PDA_ID || pdaId == ringTargetId) {
+                    runOnUiThread {
+                        statusText.text = "\uD83D\uDD14 RINGING! Someone is looking for this PDA!"
+                        Ringer.start(this@MainActivity, RING_AUDIO_DURATION_MS)
+                    }
+                } else {
+                    Log.d(TAG, "Ring trigger ignored: targetId=$ringTargetId but this PDA is $pdaId")
                 }
                 return
             }
@@ -317,7 +355,24 @@ class MainActivity : AppCompatActivity() {
                     null
                 } ?: deviceName
 
-                runOnUiThread { updateRadar(rssi, deviceName, addressSeed) }
+                // Filter radar by target PDA ID: only show the selected PDA
+                val beaconPdaId = try {
+                    // Extract PDA ID from device name like "MARJANE_PDA_01"
+                    val name = deviceName
+                    if (name.contains(TARGET_NAME_FRAGMENT, ignoreCase = true)) {
+                        val idx = name.lastIndexOf('_')
+                        if (idx > 0) {
+                            name.substring(idx + 1).toIntOrNull() ?: 0
+                        } else 0
+                    } else 0
+                } catch (e: Exception) {
+                    0
+                }
+
+                // Show only if targetPdaId is 0xFF (all) or matches this beacon's PDA ID
+                if (targetPdaId == 0xFF || beaconPdaId == targetPdaId) {
+                    runOnUiThread { updateRadar(rssi, deviceName, addressSeed) }
+                }
             }
         }
 
@@ -329,19 +384,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Returns a smoothed RSSI for `address` by averaging the last N readings. */
+    private fun smoothedRssi(address: String, rssi: Int): Int {
+        val history = rssiHistory.getOrPut(address) { mutableListOf() }
+        history.add(rssi)
+        if (history.size > RSSI_HISTORY_SIZE) {
+            history.removeAt(0)
+        }
+        return history.sum() / history.size
+    }
+
     private fun updateRadar(rssi: Int, deviceName: String, addressSeed: String) {
         mainHandler.removeCallbacks(radarResetRunnable)
 
+        val smoothed = smoothedRssi(addressSeed, rssi)
+
         val (colorHex, label) = when {
-            rssi > RSSI_HOT -> COLOR_HOT to "\uD83D\uDD25 HOT! Target within 2m"
-            rssi in RSSI_WARM_MIN..RSSI_HOT -> COLOR_WARM to "\uD83C\uDF24\uFE0F WARM! Target in Aisle"
+            smoothed > RSSI_HOT -> COLOR_HOT to "\uD83D\uDD25 HOT! Target within 2m"
+            smoothed in RSSI_WARM_MIN..RSSI_HOT -> COLOR_WARM to "\uD83C\uDF24\uFE0F WARM! Target in Aisle"
             else -> COLOR_COLD to "\u2744\uFE0F COLD! Move closer"
         }
 
         val color = Color.parseColor(colorHex)
         radarCaptionText.setTextColor(color)
-        radarCaptionText.text = "$label\n($deviceName \u00b7 ${rssi}dBm)"
-        radarView.updateTarget(rssi, addressSeed, color)
+        radarCaptionText.text = "$label\n($deviceName \u00b7 ${smoothed}dBm)"
+        radarView.updateTarget(smoothed, addressSeed, color)
 
         mainHandler.postDelayed(radarResetRunnable, RADAR_RESET_DELAY_MS)
     }
@@ -350,6 +417,8 @@ class MainActivity : AppCompatActivity() {
         radarCaptionText.setTextColor(Color.parseColor(COLOR_IDLE))
         radarCaptionText.text = "SEARCHING..."
         radarView.clearTarget()
+        // Drop stale history so a re-appearance starts from a fresh average.
+        rssiHistory.clear()
     }
 
     // ==================== RING TRIGGER (hunter side) ====================
@@ -382,7 +451,7 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         val data = AdvertiseData.Builder()
-            .addManufacturerData(BleProtocol.MANUFACTURER_ID, BleProtocol.TRIGGER_PAYLOAD)
+            .addManufacturerData(BleProtocol.MANUFACTURER_ID, BleProtocol.ringPayload(targetPdaId))
             .setIncludeDeviceName(false)
             .build()
 
